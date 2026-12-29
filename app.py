@@ -1,8 +1,10 @@
 import hashlib
+import io
 import json
 import os
 import re
 import unicodedata
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -18,8 +20,10 @@ st.set_page_config(
 )
 
 PASTA_BASE = Path("recebidos")
-EXTENSOES_PERMITIDAS = ["pdf", "xls", "xlsx", "zip"]
-TAMANHO_MAX_MB = 50
+EXTENSOES_UPLOAD = ["pdf", "xls", "xlsx", "zip"]
+EXTENSOES_INTERNAS_ZIP = {"pdf", "xls", "xlsx"}
+TAMANHO_MAX_ARQUIVO_MB = 50
+TAMANHO_MAX_ZIP_EXTRAIDO_MB = 250
 
 
 def normalizar_texto(texto: str) -> str:
@@ -78,12 +82,13 @@ with st.form("form_envio_edital", clear_on_submit=False):
 
     st.markdown("### 2. Pacote de Arquivos")
     st.caption(
-        f"Formatos aceitos: {', '.join(e.upper() for e in EXTENSOES_PERMITIDAS)} "
-        f"| Limite sugerido: {TAMANHO_MAX_MB} MB por arquivo."
+        f"Dica: se houver mais de 10 arquivos (ex.: 28 anexos), compacte a pasta em 1 único **.ZIP** e envie. "
+        f"O sistema descompacta e gera o hash SHA-512 de cada PDF/XLS/XLSX lá dentro. "
+        f"Limite: {TAMANHO_MAX_ARQUIVO_MB} MB por arquivo."
     )
     arquivos = st.file_uploader(
-        "Selecione o Edital, TR, Planilhas, Projetos, Matriz de Riscos ou um arquivo .ZIP",
-        type=EXTENSOES_PERMITIDAS,
+        "Selecione o Edital, TR, Planilhas, Projetos, Matriz de Riscos ou 1 arquivo .ZIP com tudo",
+        type=EXTENSOES_UPLOAD,
         accept_multiple_files=True,
     )
 
@@ -129,34 +134,84 @@ if enviado:
 
     for arq in arquivos or []:
         tamanho_mb = arq.size / (1024 * 1024)
-        if tamanho_mb > TAMANHO_MAX_MB:
-            erros.append(f"O arquivo '{arq.name}' excede {TAMANHO_MAX_MB} MB ({tamanho_mb:.1f} MB).")
+        if tamanho_mb > TAMANHO_MAX_ARQUIVO_MB:
+            erros.append(f"O arquivo '{arq.name}' excede {TAMANHO_MAX_ARQUIVO_MB} MB ({tamanho_mb:.1f} MB).")
 
     if erros:
         for e in erros:
             st.warning(f"⚠️ {e}")
         st.stop()
 
-    # 3. Salvamento isolado e geração do manifesto SHA-512
+    # 3. Salvamento isolado, descompactação de ZIP e geração do manifesto SHA-512
     protocolo = gerar_protocolo()
     pasta_protocolo = PASTA_BASE / protocolo
     pasta_protocolo.mkdir(parents=True, exist_ok=True)
 
     registros_arquivos = []
+    total_extraido_bytes = 0
+    limite_extraido_bytes = TAMANHO_MAX_ZIP_EXTRAIDO_MB * 1024 * 1024
+
     for arq in arquivos:
         dados = arq.getvalue()
-        nome_seguro = sanitizar_nome_arquivo(arq.name)
-        caminho_destino = pasta_protocolo / nome_seguro
-        caminho_destino.write_bytes(dados)
+        nome_lower = arq.name.lower()
 
-        registros_arquivos.append(
-            {
-                "nome_original": arq.name,
-                "nome_salvo": nome_seguro,
-                "tamanho_bytes": len(dados),
-                "sha512": calcular_sha512(dados),
-            }
-        )
+        if nome_lower.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(dados)) as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        nome_interno = info.filename
+                        # Ignora metadados de macOS/sistema
+                        if "__MACOSX" in nome_interno or os.path.basename(nome_interno).startswith("."):
+                            continue
+                        ext = Path(nome_interno).suffix.lower().lstrip(".")
+                        if ext not in EXTENSOES_INTERNAS_ZIP:
+                            continue
+
+                        total_extraido_bytes += info.file_size
+                        if total_extraido_bytes > limite_extraido_bytes:
+                            st.error(
+                                f"⛔ O conteúdo descompactado excede o limite de segurança de "
+                                f"{TAMANHO_MAX_ZIP_EXTRAIDO_MB} MB."
+                            )
+                            st.stop()
+
+                        dados_interno = zf.read(info)
+                        nome_seguro = sanitizar_nome_arquivo(nome_interno)
+                        caminho_destino = pasta_protocolo / nome_seguro
+                        caminho_destino.write_bytes(dados_interno)
+
+                        registros_arquivos.append(
+                            {
+                                "origem": f"ZIP:{arq.name}",
+                                "nome_original": nome_interno,
+                                "nome_salvo": nome_seguro,
+                                "tamanho_bytes": len(dados_interno),
+                                "sha512": calcular_sha512(dados_interno),
+                            }
+                        )
+            except zipfile.BadZipFile:
+                st.error(f"⛔ O arquivo '{arq.name}' não é um .ZIP válido ou está corrompido.")
+                st.stop()
+        else:
+            nome_seguro = sanitizar_nome_arquivo(arq.name)
+            caminho_destino = pasta_protocolo / nome_seguro
+            caminho_destino.write_bytes(dados)
+
+            registros_arquivos.append(
+                {
+                    "origem": "UPLOAD_DIRETO",
+                    "nome_original": arq.name,
+                    "nome_salvo": nome_seguro,
+                    "tamanho_bytes": len(dados),
+                    "sha512": calcular_sha512(dados),
+                }
+            )
+
+    if not registros_arquivos:
+        st.warning("⚠️ Nenhum arquivo PDF, XLS ou XLSX válido foi encontrado dentro do pacote enviado.")
+        st.stop()
 
     manifesto = {
         "protocolo": protocolo,
